@@ -1,6 +1,7 @@
 fastapi
 uvicorn
 requests
-protobuf
+blackboxprotobuf
 pycryptodome
 Pillow
+

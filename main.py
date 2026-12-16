@@ -1,10 +1,11 @@
 import os
 import io
 import time
+import traceback
 import requests
 import blackboxprotobuf
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 from PIL import Image, ImageDraw, ImageFont
@@ -12,18 +13,18 @@ from PIL import Image, ImageDraw, ImageFont
 app = FastAPI(title="Croxy Corp Independent FF API")
 
 # Render Environment Variables
-GUEST_UID = os.getenv("GUEST_UID", "")
-GUEST_PASS = os.getenv("GUEST_PASS", "")
-JWT_TOKEN_ENV = os.getenv("JWT_TOKEN", "")
-OB_VERSION = os.getenv("OB_VERSION", "OB56")
-CLIENT_VERSION = os.getenv("CLIENT_VERSION", "1.120.1")
+GUEST_UID = os.getenv("GUEST_UID", "").strip()
+GUEST_PASS = os.getenv("GUEST_PASS", "").strip()
+JWT_TOKEN_ENV = os.getenv("JWT_TOKEN", "").strip()
+OB_VERSION = os.getenv("OB_VERSION", "OB56").strip()
+CLIENT_VERSION = os.getenv("CLIENT_VERSION", "1.120.1").strip()
 
 # Garena Static AES-128-CBC Key & IV
 AES_KEY = b"Yg&tc%DEuh6%Zc^8"
 AES_IV = b"6fg&%#234!@*9012"
 
 REGION_URLS = {
-    "ind": "https://client.ind.freefiremobile.com",
+    "ind": "https://clientbp.freefireind.in",
     "pk": "https://clientbp.ggblueshark.com",
     "bd": "https://clientbp.ggblueshark.com",
     "sg": "https://clientbp.ggblueshark.com",
@@ -39,7 +40,6 @@ REGION_URLS = {
 
 TOKEN_CACHE = {"token": None, "expires_at": 0}
 
-# --- Raw Protobuf Encoder Helpers (Bina .proto file ke) ---
 def encode_varint(value: int) -> bytes:
     buf = bytearray()
     while True:
@@ -62,11 +62,9 @@ def encode_int(field_num: int, value: int) -> bytes:
     return encode_varint(tag) + encode_varint(value)
 
 def build_player_info_payload(uid: int) -> bytes:
-    # Field 1: uid (varint), Field 2: need_gallery_icons = 1
     return encode_int(1, uid) + encode_int(2, 1)
 
 def build_login_payload(uid: int, password: str, client_ver: str) -> bytes:
-    # Standard MajorLogin Protobuf fields
     return (
         encode_int(1, uid)
         + encode_string(2, password)
@@ -82,13 +80,14 @@ def decrypt_aes(enc_bytes: bytes) -> bytes:
     return unpad(cipher.decrypt(enc_bytes), AES.block_size)
 
 def extract_jwt_from_dict(data) -> str:
-    # Decoded protobuf dict me se 'eyJ...' JWT token dhoondhna
     if isinstance(data, bytes):
         text = data.decode("utf-8", errors="ignore")
-        if text.startswith("eyJ"):
-            return text
-    elif isinstance(data, str) and data.startswith("eyJ"):
-        return data
+        if "eyJ" in text:
+            idx = text.find("eyJ")
+            return text[idx:].split("\x00")[0].strip()
+    elif isinstance(data, str) and "eyJ" in data:
+        idx = data.find("eyJ")
+        return data[idx:].strip()
     elif isinstance(data, dict):
         for v in data.values():
             found = extract_jwt_from_dict(v)
@@ -101,21 +100,22 @@ def extract_jwt_from_dict(data) -> str:
                 return found
     return ""
 
-def get_jwt_token() -> str:
+def get_jwt_token(base_url: str) -> str:
     if JWT_TOKEN_ENV:
-        return JWT_TOKEN_ENV
+        return JWT_TOKEN_ENV.replace("Bearer ", "").strip()
 
     now = time.time()
     if TOKEN_CACHE["token"] and now < TOKEN_CACHE["expires_at"]:
         return TOKEN_CACHE["token"]
 
     if not GUEST_UID or not GUEST_PASS:
-        raise HTTPException(
-            status_code=503,
-            detail="Render Environment me GUEST_UID/GUEST_PASS ya JWT_TOKEN set nahi hai."
-        )
+        raise ValueError("Render Environment me GUEST_UID/GUEST_PASS ya JWT_TOKEN set nahi hai.")
 
-    payload = build_login_payload(int(GUEST_UID), GUEST_PASS, CLIENT_VERSION)
+    clean_uid = "".join(filter(str.isdigit, GUEST_UID))
+    if not clean_uid:
+        raise ValueError(f"Invalid GUEST_UID format: {GUEST_UID}")
+
+    payload = build_login_payload(int(clean_uid), GUEST_PASS, CLIENT_VERSION)
     headers = {
         "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 11; SM-G998B Build/RP1A.200720.012)",
         "X-Unity-Version": "2018.4.11f1",
@@ -124,7 +124,7 @@ def get_jwt_token() -> str:
     }
 
     res = requests.post(
-        "https://clientbp.ggblueshark.com/MajorLogin",
+        f"{base_url}/MajorLogin",
         headers=headers,
         data=encrypt_aes(payload),
         timeout=15
@@ -142,7 +142,7 @@ def get_jwt_token() -> str:
             TOKEN_CACHE["expires_at"] = now + (5 * 3600)
             return token
 
-    raise HTTPException(status_code=503, detail="MajorLogin se JWT token nahi mila. Credentials ya OB_VERSION check karein.")
+    raise ValueError(f"MajorLogin failed (HTTP {res.status_code}). Response len: {len(res.content)}")
 
 def decode_str(val, default="N/A"):
     if isinstance(val, bytes):
@@ -154,53 +154,63 @@ def home():
     return {
         "status": "online",
         "developer": "@croxy_corp",
-        "ob_version": OB_VERSION
+        "ob_version": OB_VERSION,
+        "has_guest_uid": bool(GUEST_UID),
+        "has_jwt_token": bool(JWT_TOKEN_ENV)
     }
 
-# Raw Debug Endpoint (Field numbers verify karne ke liye)
 @app.get("/raw")
 def get_raw_protobuf(uid: str, region: str = "ind"):
-    base_url = REGION_URLS.get(region.lower(), REGION_URLS["sg"])
-    token = get_jwt_token()
-    payload = build_player_info_payload(int(uid))
+    try:
+        base_url = REGION_URLS.get(region.lower(), REGION_URLS["sg"])
+        token = get_jwt_token(base_url)
+        clean_target = "".join(filter(str.isdigit, uid))
+        payload = build_player_info_payload(int(clean_target))
 
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "X-Unity-Version": "2018.4.11f1",
-        "X-GA": "v1 1",
-        "ReleaseVersion": OB_VERSION,
-        "Content-Type": "application/x-www-form-urlencoded",
-    }
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "X-Unity-Version": "2018.4.11f1",
+            "X-GA": "v1 1",
+            "ReleaseVersion": OB_VERSION,
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
 
-    res = requests.post(
-        f"{base_url}/GetPlayerPersonalShow",
-        headers=headers,
-        data=encrypt_aes(payload),
-        timeout=15
-    )
-    if res.status_code != 200 or not res.content:
-        raise HTTPException(status_code=404, detail="Garena server se empty response aaya.")
+        res = requests.post(
+            f"{base_url}/GetPlayerPersonalShow",
+            headers=headers,
+            data=encrypt_aes(payload),
+            timeout=15
+        )
+        if res.status_code != 200 or not res.content:
+            return JSONResponse(
+                status_code=502,
+                content={"error": f"Garena HTTP {res.status_code}", "body_len": len(res.content)}
+            )
 
-    decoded, _ = blackboxprotobuf.decode_message(res.content)
-    # Bytes ko readable string me convert karke return karna
-    def clean(obj):
-        if isinstance(obj, bytes):
-            return obj.decode("utf-8", errors="ignore")
-        if isinstance(obj, dict):
-            return {k: clean(v) for k, v in obj.items()}
-        if isinstance(obj, list):
-            return [clean(i) for i in obj]
-        return obj
+        decoded, _ = blackboxprotobuf.decode_message(res.content)
 
-    return clean(decoded)
+        def clean(obj):
+            if isinstance(obj, bytes):
+                return obj.decode("utf-8", errors="ignore")
+            if isinstance(obj, dict):
+                return {k: clean(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [clean(i) for i in obj]
+            return obj
 
-# Main Player Info Endpoint (Discord Bot Compatible)
+        return clean(decoded)
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={"error": str(e), "trace": traceback.format_exc().splitlines()[-3:]}
+        )
+
 @app.get("/info")
 def get_player_info(uid: str, region: str = "ind"):
     raw_data = get_raw_protobuf(uid, region)
+    if isinstance(raw_data, JSONResponse):
+        return raw_data
 
-    # Garena GetPlayerPersonalShowRes ke standard nested fields:
-    # '1': basic_info, '2': clan_basic_info, '6': social_info, '9': credit_score_info
     basic = raw_data.get("1", {}) if isinstance(raw_data.get("1"), dict) else {}
     clan = raw_data.get("2", {}) if isinstance(raw_data.get("2"), dict) else {}
     social = raw_data.get("6", {}) if isinstance(raw_data.get("6"), dict) else {}
@@ -242,10 +252,12 @@ def get_player_info(uid: str, region: str = "ind"):
         "profile_card_url": f"/profile?uid={uid}&region={region.lower()}"
     }
 
-# Custom @croxy_corp Profile Banner Generator
 @app.get("/profile")
 def generate_profile_card(uid: str, region: str = "ind"):
     data = get_player_info(uid, region)
+    if isinstance(data, JSONResponse):
+        return data
+
     player = data["playerData"]
     guild = data["guildInfo"]
 
